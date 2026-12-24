@@ -28,13 +28,40 @@
 - [x] 引入O2编译优化，改善内核运行性能
 - [x] ~~可选manual/kprobes/syscall钩子模式(kprobes钩子模式下支持切换至sus su模式)~~ 由于最新版KSU已更新inline hook，故旧版manual/syscall钩子已作废
 - [x] lz4 1.10.0 & zstd 1.5.7 算法更新&优化补丁(来自[@ferstar](https://github.com/ferstar), 移植by [@Xiaomichael](https://github.com/Xiaomichael), 6.6版本补丁重制by [@cctv18](https://github.com/cctv18))
-- [x] 可选加入 BBR/Brutal 及一系列 tcp 拥塞控制算法
+- [x] 可选加入 BBR/Brutal 及一系列 TCP 拥塞控制算法
+- [x] [实验性 TCP 全算法扩展](#tcp-full)（仅骁龙 SM8750 6.6.89，支持 BBR 与 BBRv3 共存实验）
 - [x] [ADIOS IO调度器](https://github.com/firelzrd/adios)移植
 - [x] 加入一些网络连接性能优化配置选项（用于为ipset及需要iptables等高级网络功能内核支持的程序提供支持）
 - [x] Droidspaces 容器化支持（比传统 Docker/LXC 更轻量化，便于移植的完整 Linux 环境容器实现）
 - [x] 添加了对[Mountify](https://github.com/backslashxx/mountify)模块的支持
 - [x] 加入Re:Kernel支持，与Freezer，NoActive等软件配合降低功耗
 - [x] 加入内核防格基带保护(By [@showdo](https://github.com/showdo))，有效防止恶意格机脚本/程序对系统分区数据的破坏
+<a id="tcp-full"></a>
+## 实验性 TCP 全算法扩展
+
+仅适用于[骁龙 SM8750 6.6.89 工作流](.github/workflows/fastbuild_6.6.89.yml)，不适用于天玑版及其他内核版本。在 GitHub Actions 中选择该工作流，点击 **Run workflow**，通过 `bbr_enable` 选择档案。若只想扩展可选算法、保持 CUBIC 为编译默认值，选择 `full`。
+
+| 档案 | 编译内容 | 编译默认算法 |
+| --- | --- | --- |
+| `false`（默认） | 保留源码原配置，不代表禁用 BBR | 源码原值 |
+| `true` / `default` | 原有组合，含 Brutal | 分别为 CUBIC / BBR |
+| `full` / `full-bbr` | 目标源码已有的 17 种标准算法，含 Reno，不含 Brutal | 分别为 CUBIC / BBR |
+| `lab-bbr3` | 在 `full` 基础上独立加入 BBRv3，预计 18 种；仅限 BakaSU，不自动发布 Release | CUBIC |
+
+这里的“全算法”指目标源码中的标准集合，并非所有第三方算法。`full` 包含 Reno、CUBIC、BBR、Westwood+、HTCP、Vegas、NV、BIC、HighSpeed、Hybla、Scalable、LP、Veno、YeAH、Illinois、DCTCP 和 CDG。`lab-bbr3` 使用 [WildKernels Android 15 / 6.6 回移补丁](https://github.com/WildKernels/kernel_patches/blob/b261b9ed5404280df2fe545f0d7dc07d5852290e/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android15-6.6.patch)，保留原版 `bbr`，不包含 BBRv2。
+
+**兼容性提示：** 新工作流启用扩展后，Westwood+ 注册名由 `westwood` 改为 `westwood_plus`，旧配置需按实际名称调整。DCTCP 主算法仍为 `dctcp`；ECN 条件不满足时可能回退到 `dctcp_reno`（旧版为 `dctcp-reno`），回退名称不计作独立可选算法。
+
+刷入并重启后，可只读核对已注册算法、非特权连接允许选择的算法和当前系统默认值：
+
+```sh
+cat /proc/sys/net/ipv4/tcp_available_congestion_control
+cat /proc/sys/net/ipv4/tcp_allowed_congestion_control
+cat /proc/sys/net/ipv4/tcp_congestion_control
+```
+
+> 编译内置不等于当前启用。网络管理模块可在启动后改变默认值。早期 `full` 和 `lab-bbr3` 构建已在一加 13 上通过基础回环传输测试，但不涵盖后续命名调整。BBRv3 回移涉及 TCP 核心与公共头文件，尚未完成完整 KMI、厂商驱动及长期稳定性验证。测试前请备份并准备可恢复的原厂启动镜像。
+
 ## 待实现：
 - [ ] 欧加真 SM8750 通用GKI内核（移植一加f2fs源码，实现免清data刷入）
 - [ ] zram内置化，无需外置zram.ko挂载 ~~（有了新版 lz4&zstd 补丁真的还有必要吗）~~
