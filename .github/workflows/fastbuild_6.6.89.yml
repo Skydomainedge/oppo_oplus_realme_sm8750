@@ -64,6 +64,18 @@ on:
           - 'false'
           - 'standard'
           - 'extend'
+      qdisc_cake_enable:
+        description: "内置 CAKE 队列（不修改默认队列）"
+        type: boolean
+        default: false
+      qdisc_pie_enable:
+        description: "内置 PIE 队列（不修改默认队列）"
+        type: boolean
+        default: false
+      qdisc_fq_pie_enable:
+        description: "内置 FQ-PIE 队列（不修改默认队列；自动启用 PIE）"
+        type: boolean
+        default: false
       better_net:
         description: '是否开启网络功能拓展配置(用于为ipset及需要iptables等高级网络功能内核支持的程序提供支持)'
         required: true
@@ -85,7 +97,7 @@ on:
         type: boolean
         default: 'true'
       ccache_update:
-        description: '更新ccache缓存(将本次编译生成的ccache缓存覆盖至仓库缓存，在更改编译配置、源码或需要刷新缓存时开启)'
+        description: '强制保存新的 ccache 快照，不删除旧缓存'
         required: true
         type: boolean
         default: 'false'
@@ -101,11 +113,30 @@ on:
         default: ''
 
 jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: 检查输入与构建约束
+        env:
+          SUFFIX: ${{ inputs.kernel_suffix }}
+          PROFILE: ${{ inputs.bbr_enable }}
+          ROOT_TYPE: ${{ inputs.ksu_type }}
+        run: |
+          set -eu
+          [[ "$SUFFIX" =~ ^[A-Za-z0-9_.+-]{0,64}$ && "$SUFFIX" != -* ]] || exit 1
+          if [[ "$PROFILE" == lab-bbr3 && "$ROOT_TYPE" != bakasu ]]; then
+            echo '::error::lab-bbr3 requires BakaSU'; exit 1
+          fi
+
   build:
+    needs: preflight
     runs-on: ubuntu-24.04
     outputs:
       ksuver: ${{ steps.ksu_version.outputs.ksuver }}
-      ak3name: ${{ steps.create_zip.outputs.ak3name }}
+      checkpoint: ${{ steps.image.outputs.name }}
+      digest: ${{ steps.image.outputs.digest }}
+      tcp_labels: ${{ steps.image.outputs.labels }}
     permissions:
       actions: read
       contents: read
@@ -124,33 +155,44 @@ jobs:
           sudo rm -rf /var/lib/man-db/auto-update &&
           sudo apt update &&
           sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev &
+          deps_pid=$!
           #旧版完整指令：（由于经过验证大部分指令已内置于GitHub Action环境中，故进行精简）
           #sudo apt-get install -y --no-install-recommends curl bison flex make binutils git perl gcc python3 python-is-python3 bc libssl-dev libelf-dev zip unzip ccache
           
           #使用最新版ccache-ECS（特化优化内核编译缓存，大幅提升二次不同配置编译速度）
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/ccache-x86-64 -O ccache &&
+          wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/lib/ccache-x86-64 -O ccache &&
           sudo cp -f ./ccache /usr/bin/ccache &&
           sudo chmod +x /usr/bin/ccache &&
           rm -f ./ccache &
+          ccache_pid=$!
           
           echo "正在克隆源码仓库..."
-          aria2c -s16 -x16 -k1M https://github.com/cctv18/android_kernel_common_oneplus_sm8750/archive/1fa251814f74c86488de8c765ea24375dfbfc094.zip -o common.zip &&
+          aria2c --max-tries=3 --retry-wait=4 -s16 -x16 -k1M https://github.com/cctv18/android_kernel_common_oneplus_sm8750/archive/1fa251814f74c86488de8c765ea24375dfbfc094.zip -o common.zip &&
           unzip -q common.zip && 
           mv "android_kernel_common_oneplus_sm8750-1fa251814f74c86488de8c765ea24375dfbfc094" common &&
           rm -rf common.zip &
+          source_pid=$!
           
           echo "正在克隆llvm-clang18工具链..." &&
           mkdir -p clang18 &&
-          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/clang-r510928.zip -o clang.zip &&
+          aria2c --max-tries=3 --retry-wait=4 -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/clang-r510928.zip -o clang.zip &&
           unzip -q clang.zip -d clang18 &&
           rm -rf clang.zip &
+          clang_pid=$!
           
           echo "正在克隆构建工具..." &&
-          aria2c -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/build-tools.zip -o build-tools.zip &&
+          aria2c --max-tries=3 --retry-wait=4 -s16 -x16 -k1M https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928/build-tools.zip -o build-tools.zip &&
           unzip -q build-tools.zip &&
           rm -rf build-tools.zip &
+          tools_pid=$!
           
-          wait
+          failed=0
+          for item in deps ccache source clang tools; do
+            pid_var=${item}_pid
+            if ! wait "${!pid_var}"; then echo "::error::Setup failed: $item"; failed=1; fi
+          done
+          test "$failed" = 0 || exit 1
+          test -s common/Makefile && test -x clang18/bin/clang && test -d build-tools/bin || exit 1
           echo "所有源码及llvm-Clang18工具链初始化完成！"
           echo "正在去除 ABI 保护 & 去除 dirty 后缀..."
           rm common/android/abi_gki_protected_exports_* || true
@@ -173,58 +215,21 @@ jobs:
           fi
           echo "CCACHE_REAL_KEY=$CCACHE_REAL_KEY" >> $GITHUB_ENV
 
-      - name: 载入当前版本内核的 ccache缓存
-        uses: actions/cache@v5
+      - name: 恢复同配置编译缓存
+        uses: actions/cache/restore@v5
         id: ccache-restore
+        continue-on-error: true
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ inputs.ksu_type }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-
-            ${{ env.CCACHE_REAL_KEY }}-
+            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ inputs.ksu_type }}-${{ github.sha }}-
+            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ inputs.ksu_type }}-
 
-      - name: 拉取公共预置 ccache 缓存
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "检查本地缓存状态..."
-          if [ -d "${{ env.CCACHE_DIR }}" ] && [ "$(ls -A ${{ env.CCACHE_DIR }} 2>/dev/null)" ]; then
-            echo "检测到本地已成功载入 ccache 缓存，跳过公共 ccache 拉取！"
-            exit 0
-          fi
-          
-          echo "未命中缓存，尝试拉取最新公共 ccache ..."
-          mkdir -p ${{ env.CCACHE_DIR }}
-          if [[ "${{ github.event.inputs.droidspaces_enable }}" != "false" ]]; then
-            FILE_NAME="ccache-${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}-Droidspaces.tar.zst"
-          else
-            FILE_NAME="ccache-${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }}.tar.zst"
-          fi
-          
-          if gh release download -p "$FILE_NAME" -R cctv18/public_ccache; then
-            echo "成功下载 $FILE_NAME，正在解压..."
-            tar -I zstd -xf "$FILE_NAME" -C ${{ env.CCACHE_DIR }}
-            echo "公共 ccache 恢复完成！"
-          else
-            echo "公共 ccache 中未找到对应的 ccache 文件，将进行全量全新编译..."
-          fi
-
-      - name: 清除旧 ccache 缓存
-        if: inputs.ccache_update
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "正在清除仓库中的旧 ccache 缓存..."
-          if gh cache delete ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }} -R ${{ github.repository }}; then
-            echo "成功删除旧的 ccache 缓存！"
-          else
-            echo "旧缓存不存在或已被清理！"
-          fi
-      
       - name: 初始化并配置ccache
         run: |
           # 设置ccache环境变量
-          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_COMPILERCHECK="content"
           export CCACHE_BASEDIR="${{ github.workspace }}"
           export CCACHE_NOHASHDIR="true"
           export CCACHE_NOHARDLINK="true"
@@ -241,10 +246,10 @@ jobs:
           
           # 显示初始缓存状态
           echo "ccache初始状态:"
-          ccache -s
+          ccache -s || echo "::warning::ccache stats unavailable"
           
           # 如果缓存恢复命中，显示详细信息
-          if [ "${{ steps.ccache-restore.outputs.cache-hit }}" == 'true' ]; then
+          if [ "${{ steps.ccache-restore.outputs.cache-matched-key }}" != "" ]; then
             echo "ccache缓存命中详情:"
             ccache -sv
           fi
@@ -284,7 +289,7 @@ jobs:
             sed -i "s/KSU_VERSION_TAG_FALLBACK := v0.0.1/KSU_VERSION_TAG_FALLBACK := $KSU_GIT_TAG/g" kernel/Kbuild
             #为KernelSU Next添加WildKSU管理器支持
             cd ../common/drivers/kernelsu
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/apk_sign.patch
+            wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/other_patch/apk_sign.patch
             patch -p2 -N -F 3 < apk_sign.patch || true
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在配置原版 KernelSU (tiann/KernelSU)..."
@@ -305,7 +310,7 @@ jobs:
           if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
             echo "正在添加susfs补丁..."
             git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
+            wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
             cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ./common/
             cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
             cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
@@ -396,7 +401,7 @@ jobs:
           echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
           # 应用 CVE_2026_43499 修复补丁
           cd common
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/cve-2026-43499-rtmutex-6.6.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/other_patch/cve-2026-43499-rtmutex-6.6.patch
           patch -p1 -F 3 < cve-2026-43499-rtmutex-6.6.patch
           
       - name: 启用网络功能增强优化配置
@@ -432,8 +437,35 @@ jobs:
           echo "CONFIG_IP6_NF_TARGET_MASQUERADE=y" >> ./common/arch/arm64/configs/gki_defconfig
           #由于部分机型的vintf兼容性检测规则，在开启CONFIG_IP6_NF_NAT后开机会出现"您的设备内部出现了问题。请联系您的设备制造商了解详情。"的提示，故添加一个配置修复补丁，在编译内核时隐藏CONFIG_IP6_NF_NAT=y但不影响对应功能编译
           cd common
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/config.patch
+          wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/other_patch/config.patch
           patch -p1 -F 3 < config.patch || true
+
+      - name: 配置可选 QDISC 队列
+        if: inputs.qdisc_cake_enable || inputs.qdisc_pie_enable || inputs.qdisc_fq_pie_enable
+        shell: bash
+        env:
+          ENABLE_CAKE: ${{ inputs.qdisc_cake_enable }}
+          ENABLE_PIE: ${{ inputs.qdisc_pie_enable }}
+          ENABLE_FQ_PIE: ${{ inputs.qdisc_fq_pie_enable }}
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/common
+          cfg=arch/arm64/configs/gki_defconfig
+          test -s "$cfg"
+          queues=()
+          if [[ "$ENABLE_CAKE" == true ]]; then queues+=(CAKE); fi
+          if [[ "$ENABLE_PIE" == true || "$ENABLE_FQ_PIE" == true ]]; then queues+=(PIE); fi
+          if [[ "$ENABLE_FQ_PIE" == true ]]; then queues+=(FQ_PIE); fi
+          for queue in "${queues[@]}"; do
+            grep -Fxq "config NET_SCH_$queue" net/sched/Kconfig
+            grep -Fq "obj-\$(CONFIG_NET_SCH_$queue)" net/sched/Makefile
+            test -s "net/sched/sch_${queue,,}.c"
+          done
+          for symbol in NET_SCHED "${queues[@]/#/NET_SCH_}"; do
+            sed -Ei "/^(# )?CONFIG_${symbol}(=| is not set$)/d" "$cfg"
+            printf 'CONFIG_%s=y\n' "$symbol" >> "$cfg"
+          done
+          echo "QDISC_EXPECTED=${queues[*]}" >> "$GITHUB_ENV"
 
       - name: 配置 TCP 拥塞控制（仅使用源码内已有实现）
         env:
@@ -526,14 +558,14 @@ jobs:
             echo "正在启用 Droidspaces 容器支持..."
             cd kernel_workspace/common
             # 应用 Droidspaces 容器必须补丁
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/fix_sysvipc_kabi_6_7_8.patch
+            wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/droidspaces_patch/fix_sysvipc_kabi_6_7_8.patch
             patch -p1 -F 3 < fix_sysvipc_kabi_6_7_8.patch || true
             # 修补 oplus_bsp_midas 行为，避免开机崩溃
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/fix_oplus_bsp_midas.patch
+            wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/droidspaces_patch/fix_oplus_bsp_midas.patch
             patch -p1 -F 3 < fix_oplus_bsp_midas.patch || true
             # 应用 NTSync 补丁
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/ntsync_base.patch
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch
+            wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/droidspaces_patch/ntsync_base.patch
+            wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/droidspaces_patch/ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch
             patch -p1 -F 3 < ntsync_base.patch || true
             patch -p1 -F 3 < ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
             # 开启 Droidspaces 容器所需内核支持
@@ -562,7 +594,7 @@ jobs:
               # 开启 systemd-coredump 支持
               echo "CONFIG_STATIC_USERMODEHELPER=n" >> ./arch/arm64/configs/gki_defconfig
               # 添加 Lindroid EVDI DRM 驱动
-              wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/evdi_drm.patch
+              wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/droidspaces_patch/evdi_drm.patch
               patch -p1 -F 3 < evdi_drm.patch || true
               echo "CONFIG_DRM_LINDROID_EVDI=y" >> ./arch/arm64/configs/gki_defconfig
             fi
@@ -614,6 +646,7 @@ jobs:
           echo "CONFIG_LOCALVERSION_AUTO=n" >> ./common/arch/arm64/configs/gki_defconfig
            
       - name: 构建内核
+        id: compile
         run: |
           WORKDIR="$(pwd)"
           export PATH="/usr/lib/ccache:$PATH"
@@ -628,7 +661,7 @@ jobs:
           pahole_version=$(pahole --version 2>/dev/null | head -n1); [ -z "$pahole_version" ] && echo "pahole版本：未安装" || echo "pahole版本：$pahole_version"
           
           export CCACHE_LOGFILE="${{ github.workspace }}/kernel_workspace/ccache.log"
-          export CCACHE_COMPILERCHECK="none"
+          export CCACHE_COMPILERCHECK="content"
           export CCACHE_BASEDIR="${{ github.workspace }}"
           export CCACHE_NOHASHDIR="true"
           export CCACHE_NOHARDLINK="true"
@@ -638,8 +671,8 @@ jobs:
           echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
           
           cd kernel_workspace/common
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfakestat.so
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfaketimeMT.so
+          wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/lib/libfakestat.so
+          wget https://github.com/$GITHUB_REPOSITORY/raw/$GITHUB_SHA/lib/libfaketimeMT.so
           chmod 777 ./*.so
           export FAKESTAT="2025-05-25 12:00:00"
           export FAKETIME="@2025-05-25 13:00:00"
@@ -677,7 +710,7 @@ jobs:
           chmod +x cc-wrapper ld-wrapper
           echo "--- 编译前环境时间: $(LD_PRELOAD=$PRELOAD_LIBS date) ---"
           echo "--- 编译前环境文件时间戳: ---"
-          LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile
+          LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile || echo "::warning::stat unavailable"
           
           #在构建内核的同时清除不必要的.NET, Android NDK, Haskell, CodeQL运行库，清理空间且不阻塞后续步骤运行
           sudo rm -rf /usr/share/dotnet &
@@ -685,6 +718,10 @@ jobs:
           sudo rm -rf /opt/ghc &
           sudo rm -rf /opt/hostedtoolcache/CodeQL &
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig || exit 1
+          for queue in ${QDISC_EXPECTED:-}; do
+            grep -Fxq "CONFIG_NET_SCH_$queue=y" out/.config || { echo "::error::QDISC $queue 未内置"; exit 1; }
+          done
+          echo "QDISC verified: ${QDISC_EXPECTED:-source defaults}" >> "$GITHUB_STEP_SUMMARY"
           # 核对 BakaSU 内置和 TCP Optimiser 探测前提，不改默认队列或应用权限。
           if [[ "${{ inputs.ksu_type }}" == bakasu || "${{ inputs.ksu_type }}" == sukisu ]]; then
             for symbol in KSU MODULES MODVERSIONS INET; do
@@ -720,20 +757,71 @@ jobs:
           # 编译后时间劫持二次校验
           echo "--- 编译后环境时间: $(LD_PRELOAD=$PRELOAD_LIBS date) ---"
           echo "--- 编译后环境文件时间戳: ---"
-          LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile
+          LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile || echo "::warning::stat unavailable"
           echo "内核编译完成！"
           echo "ccache状态："
-          ccache -s
+          ccache -s || echo "::warning::ccache stats unavailable"
           echo "编译后空间:"
           df -h
 
-      - name: 保存新的 ccache 缓存
-        if: inputs.ccache_update || steps.ccache-restore.outputs.cache-hit != 'true'
+      - name: 保留编译缓存（包括 make 失败）
+        if: ${{ !cancelled() && (steps.compile.outcome == 'failure' || steps.compile.outcome == 'success') && (inputs.ccache_update || steps.compile.outcome == 'failure' || !steps.ccache-restore.outputs.cache-matched-key) }}
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
-         
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ inputs.ksu_type }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 上传 Ccache 调试日志
+        continue-on-error: true
+        if: always() && inputs.ccache_debug
+        uses: actions/upload-artifact@v7
+        with:
+          name: ccache-debug-log-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/kernel_workspace/ccache.log
+          archive: true
+
+      - name: 封存未打包 Image
+        id: image
+        run: |
+          set -eu
+          cd kernel_workspace/common/out/arch/arm64/boot
+          test -s Image
+          echo "name=image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum Image | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "labels=${TCP_BUILD_LABELS:-kernel defaults}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.image.outputs.name }}
+          path: kernel_workspace/common/out/arch/arm64/boot/Image
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ak3name: ${{ steps.create_zip.outputs.ak3name }}
+      digest: ${{ steps.create_zip.outputs.digest }}
+    env:
+      KSUVER: ${{ needs.build.outputs.ksuver || 'none' }}
+      TCP_BUILD_LABELS: ${{ needs.build.outputs.tcp_labels }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.checkpoint }}
+          path: kernel_workspace/common/out/arch/arm64/boot
+      - name: 核验同次运行的 Image
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+        run: |
+          cd kernel_workspace/common/out/arch/arm64/boot
+          echo "$EXPECTED  Image" | sha256sum -c -
+
       - name: 应用KPM并修补内核
         if: inputs.kpm_enable
         run: |
@@ -770,7 +858,7 @@ jobs:
             KSU_TYPENAME="none"
           fi
           if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
-            wget https://raw.githubusercontent.com/$GITHUB_REPOSITORY/refs/heads/$GITHUB_REF_NAME/zram.zip
+            wget https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/zram.zip
           fi
           if [[ ${{ github.event.inputs.kpm_enable }} == 'true' ]]; then
             wget https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip
@@ -812,23 +900,21 @@ jobs:
           echo "BBG: ${{ github.event.inputs.baseband_guard }}" >> ./ak3.log
           zip -z ../$AK3_NAME < ./ak3.log
 
-      - name: 上传 Ccache 调试日志
-        if: always() && inputs.ccache_debug
-        uses: actions/upload-artifact@v7
-        with:
-          name: ccache-debug-log
-          path: ${{ github.workspace }}/kernel_workspace/ccache.log
-          archive: true
+          unzip -tq "../$AK3_NAME"
+          unzip -p "../$AK3_NAME" Image | cmp - ./Image
+          echo "digest=$(sha256sum "../$AK3_NAME" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: 上传 ZIP 工件
         uses: actions/upload-artifact@v7
         with:
           path: ${{ github.workspace }}/kernel_workspace/AnyKernel*.zip
           archive: false
+          overwrite: true
+          if-no-files-found: error
 
   release:
     if: github.ref == 'refs/heads/main' && inputs.bbr_enable != 'lab-bbr3'
-    needs: build
+    needs: [build, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -839,9 +925,17 @@ jobs:
       - name: 下载 ZIP 工件
         uses: actions/download-artifact@v8
         with:
-          name: ${{ needs.build.outputs.ak3name }}
+          name: ${{ needs.package.outputs.ak3name }}
           path: ./release_zips
           skip-decompress: true
+      - name: 发布前验证 ZIP
+        env:
+          EXPECTED: ${{ needs.package.outputs.digest }}
+          ZIP: ${{ needs.package.outputs.ak3name }}
+        run: |
+          cd release_zips
+          echo "$EXPECTED  $ZIP" | sha256sum -c -
+          unzip -tq "$ZIP"
 
       - name: 设置环境变量
         run: |
