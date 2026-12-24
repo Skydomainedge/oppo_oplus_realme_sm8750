@@ -479,6 +479,29 @@ jobs:
             if [[ "$algo" == HSTCP ]]; then source_name=highspeed; fi
             test -s "net/ipv4/tcp_${source_name}.c"
           done
+          # Socket IDs only: keep Kconfig symbols, implementation and ECN fallback logic.
+          python3 - <<'PY_NAMES'
+          from pathlib import Path
+          import re
+          edits = []
+          for file, old, new, field in [
+              ('tcp_westwood.c', 'westwood', 'westwood_plus', r'\.name\s*=\s*'),
+              ('Kconfig', 'westwood', 'westwood_plus', r'default\s+'),
+              ('tcp_dctcp.c', 'dctcp-reno', 'dctcp_reno', r'\.name\s*=\s*'),
+          ]:
+              path = Path('net/ipv4') / file
+              source = path.read_text()
+              if file == 'tcp_dctcp.c' and not re.search(r'\.name\s*=\s*"dctcp"', source):
+                  raise SystemExit('Missing DCTCP primary name')
+              suffix = r'(?=\s+if DEFAULT_WESTWOOD$)' if file == 'Kconfig' else ''
+              pattern = rf'(?m)^([ \t]*{field})"{old}"{suffix}'
+              updated, count = re.subn(pattern, lambda m: m[1] + '"' + new + '"', source)
+              if count != 1 or f'"{new}"' in source:
+                  raise SystemExit(f'Unexpected TCP naming context: {file}')
+              edits.append((path, updated))
+          for path, updated in edits:
+              path.write_text(updated)
+          PY_NAMES
           # 仅重写本档案管理的配置；默认算法由 Kconfig choice 生成。
           keys=$(IFS='|'; echo "${algos[*]}")
           sed -Ei "/^(# )?CONFIG_(TCP_CONG_(ADVANCED|${keys})|DEFAULT_(TCP_CONG|BIC|CUBIC|HTCP|HYBLA|VEGAS|VENO|WESTWOOD|DCTCP|CDG|BBR|BRUTAL|RENO))(=| is not set)/d" "$cfg"
@@ -679,7 +702,18 @@ jobs:
             if [[ "$TCP_EXPECTED_PROFILE" == full* || "$TCP_EXPECTED_PROFILE" == lab-bbr3 ]]; then
               grep -Fxq '# CONFIG_TCP_CONG_BRUTAL is not set' out/.config || exit 1
             fi
-            echo "TCP verified: reno $TCP_EXPECTED_ALGOS; default=$TCP_EXPECTED_DEFAULT" >> "$GITHUB_STEP_SUMMARY"
+            # Separate implementation labels from Kconfig symbols and socket IDs.
+            tcp_labels=()
+            for algo in RENO $TCP_EXPECTED_ALGOS; do
+              case "$algo" in
+                WESTWOOD) tcp_labels+=('Westwood+ (westwood_plus)') ;;
+                DCTCP) tcp_labels+=('DCTCP (dctcp; 无 ECN 时可回退 dctcp_reno)') ;;
+                HSTCP) tcp_labels+=('HighSpeed (highspeed)') ;;
+                *) tcp_labels+=("${algo,,}") ;;
+              esac
+            done
+            echo "TCP 配置核验：${tcp_labels[*]}；默认=$TCP_EXPECTED_DEFAULT" >> "$GITHUB_STEP_SUMMARY"
+            echo "TCP_BUILD_LABELS=${tcp_labels[*]}" >> "$GITHUB_ENV"
           fi
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
           
@@ -771,6 +805,7 @@ jobs:
           echo "LZ4KD: ${{ github.event.inputs.lz4kd_enable }}" >> ./ak3.log
           echo "IPset: ${{ github.event.inputs.better_net }}" >> ./ak3.log
           echo "TCP profile: ${{ github.event.inputs.bbr_enable }}" >> ./ak3.log
+          echo "TCP algorithms: ${TCP_BUILD_LABELS:-kernel defaults}" >> ./ak3.log
           echo "Droidspaces: ${{ github.event.inputs.droidspaces_enable }}" >> ./ak3.log
           echo "ADIOS: ${{ github.event.inputs.adios_enable }}" >> ./ak3.log
           echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}" >> ./ak3.log
